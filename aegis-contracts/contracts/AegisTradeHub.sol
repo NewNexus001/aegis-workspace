@@ -287,15 +287,10 @@ contract AegisTradeHub {
         require(success, "Aegis: transfer failed");
     }
 
-    /// @notice Slash a staker's collateral for bad behavior or timeout
-    /// @dev Only callable by owner (governance/DAO in production)
-    /// @dev Cannot slash within MIN_STAKE_LOCK_BLOCKS of last activity to prevent front-running
-    /// @param agent The agent to slash
-    /// @param amount Amount to slash (goes to protocol fee reserve)
-    /// @param reason Human-readable reason
     event StakeFlaggedForSlash(address indexed agent, uint256 timestamp);
 
     /// @notice Flag an agent's stake for slashing (blocks their withdrawal)
+    /// @param agent The agent to flag for slashing
     function flagForSlash(address agent) external onlyOwner {
         require(stakes[agent].active, "Aegis: agent has no stake");
         stakes[agent].pendingSlash = true;
@@ -303,6 +298,10 @@ contract AegisTradeHub {
     }
 
     /// @notice Execute the actual slash after flagging
+    /// @dev Only callable by owner (governance/DAO in production)
+    /// @param agent The agent to slash
+    /// @param amount Amount to slash (goes to protocol fee reserve)
+    /// @param reason Human-readable reason
     function slashStake(
         address agent,
         uint256 amount,
@@ -320,7 +319,7 @@ contract AegisTradeHub {
         stake.pendingSlash = false;
 
         (bool success, ) = payable(protocolFeeReserve).call{value: amount}("");
-        require(success, "Aegis: slash transfer failed — check protocolFeeReserve accepts ETH");
+        require(success, "Aegis: slash transfer failed");
 
         emit StakeSlashed(agent, amount, reason, block.timestamp);
     }
@@ -388,7 +387,7 @@ contract AegisTradeHub {
         // ── EFFECTS: record settlement before transfers ──
         escrowSettled[invoiceHash] = true;
 
-        // Determine split — use custom or default
+        // Determine split - use custom or default
         EscrowSplit memory split = escrowSplits[invoiceHash];
         if (split.supplierBps == 0 && split.poolBps == 0 && split.feeBps == 0) {
             split = defaultSplit;
@@ -454,6 +453,6 @@ contract AegisTradeHub {
         protocolFeeReserve = newReserve;
     }
 
-    // No receive() — ETH only enters via executeEscrowSplit or depositStake
+    // No receive() - ETH only enters via executeEscrowSplit or depositStake
     // This prevents unaccounted ETH from being trapped in the contract
 }

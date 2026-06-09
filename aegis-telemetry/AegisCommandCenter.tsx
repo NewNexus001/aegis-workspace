@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+/// <reference types="vite/client" />
+import { useEffect, useRef, useState, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Shield, Zap, AlertTriangle, Mic, Radio, Cpu } from "lucide-react";
+import { Shield, Zap, AlertTriangle, Mic, Radio, Cpu, Wifi, WifiOff } from "lucide-react";
 import confetti from "canvas-confetti";
 import * as THREE from "three";
 
@@ -53,6 +54,9 @@ const C = {
   border: "#1a2a20",
 } as const;
 
+// ─── MCP Server URL ───────────────────────────────────────────────
+const MCP_HTTP_URL = import.meta.env.VITE_MCP_HTTP_URL || "http://localhost:3001";
+
 // ─── Types ────────────────────────────────────────────────────────
 interface Invoice {
   id: string;
@@ -70,6 +74,19 @@ interface ChaosEvent {
   message: string;
   recovering: boolean;
   timestamp: number;
+}
+
+interface McpState {
+  agent: string;
+  chain: { id: number; name: string };
+  contract: string | null;
+  invoices: Invoice[];
+  invoiceCount: number;
+  settledCount: number;
+  escrowPool: string;
+  staked: string;
+  uptime: string;
+  block: number;
 }
 
 // ─── Three.js GPU Particle Constellation ───────────────────────────
@@ -314,33 +331,8 @@ function fireConfetti() {
   }, 300);
 }
 
-// ─── Deterministic invoice generator ──────────────────────────────
-let invoiceCounter = 0;
-function generateInvoice(): Invoice {
-  invoiceCounter++;
-  const currencies = ["USDC", "USDT", "PHRS", "DAI"];
-  const amounts = ["1,250.00", "8,400.50", "320.75", "15,000.00", "999.99", "42,600.00"];
-  return {
-    id: `INV-${String(invoiceCounter).padStart(6, "0")}`,
-    amount: amounts[invoiceCounter % amounts.length],
-    currency: currencies[invoiceCounter % currencies.length],
-    ref: `TX-${Math.random().toString(36).slice(2, 10).toUpperCase()}`,
-    state: "contention",
-    timestamp: Date.now(),
-  };
-}
-
-// ─── Chaos event generator ────────────────────────────────────────
-const CHAOS_TYPES = [
-  { type: "RPC_DELAY", severity: "warn" as const, msg: "Upstream node latency spike detected" },
-  { type: "DOUBLE_SPEND", severity: "critical" as const, msg: "Attempted double-spend on tx 0x7f3a...b2c1" },
-  { type: "MALFORMED_INPUT", severity: "error" as const, msg: "Rejected malformed calldata from agent-09" },
-  { type: "STATE_FORK", severity: "critical" as const, msg: "Chain reorganization detected at block 688,741" },
-  { type: "STAKE_DRAIN", severity: "critical" as const, msg: "Flash-loan attack vector blocked by 5-block lock" },
-];
-
 // ─── Top Bar ──────────────────────────────────────────────────────
-function TopBar({ block, tps }: { block: number; tps: number }) {
+function TopBar({ block, tps, connected }: { block: number; tps: number; connected: boolean }) {
   return (
     <motion.div
       initial={{ y: -40, opacity: 0 }}
@@ -354,6 +346,20 @@ function TopBar({ block, tps }: { block: number; tps: number }) {
         <span className="font-mono text-sm tracking-widest" style={{ color: C.green }}>
           PROJECT AEGIS
         </span>
+        <motion.div
+          animate={{ opacity: [0.4, 1, 0.4] }}
+          transition={{ duration: 2, repeat: Infinity }}
+          className="flex items-center gap-1 ml-2"
+        >
+          {connected ? (
+            <Wifi size={12} color={C.green} />
+          ) : (
+            <WifiOff size={12} color={C.crimson} />
+          )}
+          <span className="font-mono text-[10px]" style={{ color: connected ? C.green : C.crimson }}>
+            {connected ? "MCP LINKED" : "OFFLINE"}
+          </span>
+        </motion.div>
       </div>
 
       <div className="flex items-center gap-6">
@@ -649,6 +655,7 @@ function VoiceOrb({ listening, lastCommand }: { listening: boolean; lastCommand:
 export default function AegisCommandCenter() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const recognitionRef = useRef<SpeechRecognition | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
 
   const [block, setBlock] = useState(688680);
   const [tps, setTps] = useState(32402);
@@ -657,6 +664,7 @@ export default function AegisCommandCenter() {
   const [shakingId, setShakingId] = useState<string | null>(null);
   const [voiceListening, setVoiceListening] = useState(false);
   const [lastCommand, setLastCommand] = useState("");
+  const [connected, setConnected] = useState(false);
 
   const triggerTrajectoryRef = useRef<(() => void) | null>(null);
 
@@ -671,7 +679,7 @@ export default function AegisCommandCenter() {
     };
   }, []);
 
-  // ── Block & TPS ticker ──
+  // ── Block & TPS ticker (from server or local fallback) ──
   useEffect(() => {
     const id = setInterval(() => {
       setBlock((b) => b + 1);
@@ -680,20 +688,54 @@ export default function AegisCommandCenter() {
     return () => clearInterval(id);
   }, []);
 
-  // ── Invoice lifecycle: contention → resolving → settled ──
+  // ── Local fallback invoice generator ──
+  const localInvoiceCounter = useRef(0);
+  const generateLocalInvoice = useCallback((): Invoice => {
+    localInvoiceCounter.current++;
+    const currencies = ["USDC", "USDT", "PHRS", "DAI"];
+    const amounts = ["1,250.00", "8,400.50", "320.75", "15,000.00", "999.99", "42,600.00"];
+    return {
+      id: `INV-${String(localInvoiceCounter.current).padStart(6, "0")}`,
+      amount: amounts[localInvoiceCounter.current % amounts.length],
+      currency: currencies[localInvoiceCounter.current % currencies.length],
+      ref: `TX-${Math.random().toString(36).slice(2, 10).toUpperCase()}`,
+      state: "contention",
+      timestamp: Date.now(),
+    };
+  }, []);
+
+  // ── Fetch initial state from MCP server ──
+  const fetchState = useCallback(async () => {
+    try {
+      const res = await fetch(`${MCP_HTTP_URL}/api/state`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const state: McpState = await res.json();
+      setInvoices(state.invoices || []);
+      setBlock(state.block || 688680);
+      setConnected(true);
+    } catch {
+      setConnected(false);
+    }
+  }, []);
+
+  // ── Local fallback: generate invoices when disconnected ──
   useEffect(() => {
-    // Add new invoices
+    if (connected) return;
+
     const addId = setInterval(() => {
       setInvoices((prev) => {
-        const next = [...prev, generateInvoice()];
+        const next = [...prev, generateLocalInvoice()];
         return next.length > 12 ? next.slice(-12) : next;
       });
     }, 2200);
 
     return () => clearInterval(addId);
-  }, []);
+  }, [connected, generateLocalInvoice]);
 
+  // ── Local fallback: progress invoice state when disconnected ──
   useEffect(() => {
+    if (connected) return;
+
     const transitionId = setInterval(() => {
       setInvoices((prev) => {
         const now = Date.now();
@@ -705,56 +747,111 @@ export default function AegisCommandCenter() {
           }
           if (inv.state === "resolving" && now - inv.timestamp > 6000) {
             changed = true;
+            triggerTrajectoryRef.current?.();
             return { ...inv, state: "settled" as const };
           }
           return inv;
         });
-        if (changed) {
-          const newlySettled = next.filter((inv) => inv.state === "settled")
-            .filter((inv) => !prev.some((p) => p.id === inv.id && p.state === "settled"));
-          for (let k = 0; k < newlySettled.length; k++) {
-            triggerTrajectoryRef.current?.();
-          }
-        }
         return changed ? next : prev;
       });
     }, 500);
 
     return () => clearInterval(transitionId);
-  }, []);
+  }, [connected]);
 
-  // ── Chaos event injection ──
+  // ── SSE connection to MCP server ──
   useEffect(() => {
-    const timeouts: ReturnType<typeof setTimeout>[] = [];
-    const id = setInterval(() => {
-      const template = CHAOS_TYPES[Math.floor(Math.random() * CHAOS_TYPES.length)];
-      const evt: ChaosEvent = {
-        id: `CH-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        type: template.type,
-        severity: template.severity,
-        message: template.msg,
-        recovering: false,
-        timestamp: Date.now(),
-      };
+    fetchState();
 
-      setChaosEvents((prev) => [evt, ...prev].slice(0, 20));
-      setShakingId(evt.id);
-      timeouts.push(setTimeout(() => setShakingId(null), 600));
+    const connectSSE = () => {
+      try {
+        const es = new EventSource(`${MCP_HTTP_URL}/api/events`);
+        eventSourceRef.current = es;
 
-      // Auto-recover after shake
-      timeouts.push(setTimeout(() => {
-        setChaosEvents((prev) => prev.map((e) => (e.id === evt.id ? { ...e, recovering: true } : e)));
-        timeouts.push(setTimeout(() => {
-          setChaosEvents((prev) => prev.map((e) => (e.id === evt.id ? { ...e, recovering: false } : e)));
-        }, 3000));
-      }, 800));
-    }, 3500);
+        es.addEventListener("connected", () => setConnected(true));
+
+        es.addEventListener("invoice_attested", (e) => {
+          try {
+            const data = JSON.parse(e.data);
+            const inv = data.payload?.invoice as Invoice | undefined;
+            if (inv) {
+              setInvoices((prev) => {
+                const next = [...prev, inv];
+                return next.length > 12 ? next.slice(-12) : next;
+              });
+            }
+          } catch { /* ignore parse errors */ }
+        });
+
+        es.addEventListener("invoice_settled", (e) => {
+          try {
+            const data = JSON.parse(e.data);
+            const inv = data.payload?.invoice as Invoice | undefined;
+            if (inv) {
+              setInvoices((prev) =>
+                prev.map((i) => (i.id === inv.id ? { ...i, state: "settled" as const } : i))
+              );
+              triggerTrajectoryRef.current?.();
+              fireConfetti();
+            }
+          } catch { /* ignore */ }
+        });
+
+        es.addEventListener("trade_executed", (e) => {
+          try {
+            const data = JSON.parse(e.data);
+            const inv = data.payload?.invoice as Invoice | undefined;
+            if (inv) {
+              triggerTrajectoryRef.current?.();
+              triggerTrajectoryRef.current?.();
+            }
+          } catch { /* ignore */ }
+        });
+
+        es.addEventListener("chaos_event", (e) => {
+          try {
+            const data = JSON.parse(e.data);
+            const payload = data.payload as { type: string; severity: string; msg: string } | undefined;
+            if (payload) {
+              const evt: ChaosEvent = {
+                id: `CH-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                type: payload.type,
+                severity: payload.severity as ChaosEvent["severity"],
+                message: payload.msg,
+                recovering: false,
+                timestamp: Date.now(),
+              };
+              setChaosEvents((prev) => [evt, ...prev].slice(0, 20));
+              setShakingId(evt.id);
+              setTimeout(() => setShakingId(null), 600);
+              setTimeout(() => {
+                setChaosEvents((prev) => prev.map((c) => (c.id === evt.id ? { ...c, recovering: true } : c)));
+                setTimeout(() => {
+                  setChaosEvents((prev) => prev.map((c) => (c.id === evt.id ? { ...c, recovering: false } : c)));
+                }, 3000);
+              }, 800);
+            }
+          } catch { /* ignore */ }
+        });
+
+        es.onerror = () => {
+          setConnected(false);
+          es.close();
+          // Reconnect after delay
+          setTimeout(connectSSE, 3000);
+        };
+      } catch {
+        setConnected(false);
+        setTimeout(connectSSE, 3000);
+      }
+    };
+
+    connectSSE();
 
     return () => {
-      clearInterval(id);
-      timeouts.forEach(clearTimeout);
+      eventSourceRef.current?.close();
     };
-  }, []);
+  }, [fetchState]);
 
   // ── Web Speech API ──
   useEffect(() => {
@@ -787,6 +884,8 @@ export default function AegisCommandCenter() {
 
           if (command.includes("settle") || command.includes("liquify")) {
             fireConfetti();
+            // Trigger settle on MCP server
+            fetch(`${MCP_HTTP_URL}/api/demo/settle`, { method: "POST" }).catch(() => {});
           }
         }
       }
@@ -815,7 +914,7 @@ export default function AegisCommandCenter() {
 
       {/* HUD overlay */}
       <div className="relative z-10 flex flex-col h-full">
-        <TopBar block={block} tps={tps} />
+        <TopBar block={block} tps={tps} connected={connected} />
 
         <div className="flex-1 grid grid-cols-3 gap-3 p-3 min-h-0">
           {/* Panel A: Speculative Matrix */}
@@ -872,7 +971,9 @@ export default function AegisCommandCenter() {
           <span>
             UPTIME: <span style={{ color: C.green }}>99.97%</span>
           </span>
-          <span style={{ color: C.green }}>● SYSTEM OPERATIONAL</span>
+          <span style={{ color: connected ? C.green : C.crimson }}>
+            {connected ? "● MCP BRIDGE ACTIVE" : "● RECONNECTING..."}
+          </span>
         </motion.div>
       </div>
 

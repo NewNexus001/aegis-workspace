@@ -1,0 +1,19 @@
+{
+  "name": "aegis-contracts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "compile": "hardhat compile",
+    "deploy:testnet": "hardhat run deploy/deploy.ts --network pharos_atlantic",
+    "clean": "hardhat clean"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.2",
+    "dotenv": "^16.6.1",
+    "hardhat": "^2.22.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.9.3",
+    "viem": "^2.52.2"
+  }
+}

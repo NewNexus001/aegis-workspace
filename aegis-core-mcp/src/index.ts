@@ -5,6 +5,7 @@ import { createPublicClient, createWalletClient, http, parseEther, type Address,
 import { privateKeyToAccount } from "viem/accounts";
 import { z } from "zod";
 import * as dotenv from "dotenv";
+import { startHttpServer, broadcastEvent } from "./http-server.js";
 
 dotenv.config();
 
@@ -151,6 +152,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const baselineStake = (scaledUnits * 10n) / 100n;
         const gameTheoreticStake = (baselineStake * lnMultiplier) / 1000000n;
 
+        // Broadcast event to connected UI clients
+        broadcastEvent({
+          type: "invoice_attested",
+          payload: {
+            source: "mcp_tool",
+            tool: "calculate_invoice_terms",
+            amount: rawAmountUSD,
+            counterparty: counterpartyAddress,
+            scaledUnits: scaledUnits.toString(),
+            stakeRequired: gameTheoreticStake.toString(),
+          },
+        });
+
         return {
           content: [
             {
@@ -177,6 +191,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           to: recipient as Address,
           value: parseEther(amountPHRS),
           nonce: onChainNonce,
+        });
+
+        // Broadcast trade execution to UI
+        broadcastEvent({
+          type: "trade_executed",
+          payload: {
+            source: "mcp_tool",
+            tool: "execute_x402_micropayment",
+            recipient,
+            amountPHRS,
+            nonce,
+            txHash,
+          },
         });
 
         return {
@@ -235,11 +262,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 });
 
-// ─── Initialize stdio transport ───────────────────────────────────
+// ─── Initialize MCP stdio + HTTP bridge ──────────────────────────
 async function init() {
+  // Start HTTP/SSE bridge for UI connectivity (non-blocking)
+  await startHttpServer();
+
+  // Start MCP stdio transport for CLI integration
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("Aegis Core 1M-Engineer Engine online over stdio.");
+  console.error("Aegis Core 1M-Engineer Engine online over stdio + HTTP bridge.");
 }
 
 init().catch((err) => {
